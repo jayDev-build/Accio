@@ -113,6 +113,14 @@ public class DispatchService {
                 .map(DispatchOffer::getRiderId)
                 .collect(Collectors.toSet());
 
+        Map<String, Instant> lastExpiredAtByRider = new HashMap<>();
+        for (DispatchOffer o : existingOffers) {
+            if (o.getStatus() == OfferStatus.EXPIRED) {
+                Instant expiredAt = o.getRespondedAt() != null ? o.getRespondedAt() : o.getExpiresAt();
+                lastExpiredAtByRider.merge(o.getRiderId(), expiredAt, (a, b) -> a.isAfter(b) ? a : b);
+            }
+        }
+
         List<RiderLocationStore.NearbyRider> nearby = locationStore.findNearbyOnlineRiders(
                 restaurant.getLat(),
                 restaurant.getLng(),
@@ -124,24 +132,100 @@ public class DispatchService {
         order.incrementDispatchAttempts();
         order.setUpdatedAt(now);
 
+        long reofferCooldownSeconds = properties.dispatch().offerTimeoutSeconds();
+
+        // Pass 1: strictly prefer eligible online riders who have NOT yet been offered this order (M4 failover).
+        CandidateSelection selection = selectBestCandidate(
+                nearby, order, restaurant, surge, now, alreadyOfferedRiderIds, false, lastExpiredAtByRider, reofferCooldownSeconds
+        );
+        boolean isReofferWave = false;
+
+        // Pass 2 (fallback wave): if no un-offered riders are available, allow re-offering eligible online
+        // riders whose previous offer expired (either after cooldown OR after returning online with a fresh ping).
+        if (selection == null && !lastExpiredAtByRider.isEmpty()) {
+            selection = selectBestCandidate(
+                    nearby, order, restaurant, surge, now, alreadyOfferedRiderIds, true, lastExpiredAtByRider, reofferCooldownSeconds
+            );
+            isReofferWave = selection != null;
+        }
+
+        if (selection != null) {
+            Instant expiresAt = now.plusSeconds(properties.dispatch().offerTimeoutSeconds());
+            DispatchOffer offer = new DispatchOffer(
+                    "off_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16),
+                    orderId,
+                    selection.candidate().riderId(),
+                    GeoUtils.roundKm(selection.candidate().distanceKm()),
+                    now,
+                    expiresAt
+            );
+            offerRepository.save(offer);
+            orderRepository.save(order);
+            log.info("Dispatched offer {} for order {} to rider {} (distance={} km, batched={}, detour={} km, reoffer={}, surge={}x [{}])",
+                    offer.getId(), orderId, selection.candidate().riderId(), offer.getDistanceKm(),
+                    selection.eval().batched(), selection.eval().detourKm(), isReofferWave,
+                    surge.surgeMultiplier(), surge.surgeLevel());
+            return Optional.of(offer);
+        }
+
+        orderRepository.save(order);
+        return Optional.empty();
+    }
+
+    private record CandidateSelection(
+            RiderLocationStore.NearbyRider candidate,
+            DispatchScoringService.CandidateEvaluation eval
+    ) {}
+
+    private CandidateSelection selectBestCandidate(
+            List<RiderLocationStore.NearbyRider> nearby,
+            Order order,
+            Restaurant restaurant,
+            SurgeService.SurgeSnapshot surge,
+            Instant now,
+            Set<String> alreadyOfferedRiderIds,
+            boolean reofferMode,
+            Map<String, Instant> lastExpiredAtByRider,
+            long reofferCooldownSeconds
+    ) {
         RiderLocationStore.NearbyRider bestCandidate = null;
         DispatchScoringService.CandidateEvaluation bestEval = null;
         double bestScore = Double.MAX_VALUE;
+        Instant cutoff = now.minusSeconds(properties.rider().offlineTimeoutSeconds());
 
         for (RiderLocationStore.NearbyRider candidate : nearby) {
-            if (alreadyOfferedRiderIds.contains(candidate.riderId())) {
+            boolean wasOffered = alreadyOfferedRiderIds.contains(candidate.riderId());
+            if (!reofferMode && wasOffered) {
                 continue;
             }
+            if (reofferMode) {
+                if (!wasOffered) {
+                    continue;
+                }
+                Instant lastExpired = lastExpiredAtByRider.get(candidate.riderId());
+                if (lastExpired == null) {
+                    continue;
+                }
+            }
+
             Rider rider = riderRepository.findByIdForUpdate(candidate.riderId()).orElse(null);
             if (rider == null || !rider.isOnline()) {
                 continue;
             }
-            if (rider.getLastSeenAt() == null ||
-                    rider.getLastSeenAt().isBefore(now.minusSeconds(properties.rider().offlineTimeoutSeconds()))) {
+            if (rider.getLastSeenAt() == null || rider.getLastSeenAt().isBefore(cutoff)) {
                 continue;
             }
             if (rider.getActiveOrderCount() >= rider.getCapacity()) {
                 continue;
+            }
+
+            if (reofferMode) {
+                Instant lastExpired = lastExpiredAtByRider.get(candidate.riderId());
+                boolean cooldownElapsed = !lastExpired.plusSeconds(reofferCooldownSeconds).isAfter(now);
+                boolean cameBackOnline = rider.getLastSeenAt().isAfter(lastExpired);
+                if (!cooldownElapsed && !cameBackOnline) {
+                    continue;
+                }
             }
 
             DispatchScoringService.CandidateEvaluation eval = scoringService.evaluate(
@@ -159,26 +243,9 @@ public class DispatchService {
             }
         }
 
-        if (bestCandidate != null && bestEval != null) {
-            Instant expiresAt = now.plusSeconds(properties.dispatch().offerTimeoutSeconds());
-            DispatchOffer offer = new DispatchOffer(
-                    "off_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16),
-                    orderId,
-                    bestCandidate.riderId(),
-                    GeoUtils.roundKm(bestCandidate.distanceKm()),
-                    now,
-                    expiresAt
-            );
-            offerRepository.save(offer);
-            orderRepository.save(order);
-            log.info("Dispatched offer {} for order {} to rider {} (distance={} km, batched={}, detour={} km, surge={}x [{}])",
-                    offer.getId(), orderId, bestCandidate.riderId(), offer.getDistanceKm(),
-                    bestEval.batched(), bestEval.detourKm(), surge.surgeMultiplier(), surge.surgeLevel());
-            return Optional.of(offer);
-        }
-
-        orderRepository.save(order);
-        return Optional.empty();
+        return (bestCandidate != null && bestEval != null)
+                ? new CandidateSelection(bestCandidate, bestEval)
+                : null;
     }
 
     /**

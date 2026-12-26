@@ -332,6 +332,47 @@ class DispatchConcurrencyTest {
         assertThat(surge.surgeLevel()).isIn("HIGH", "CRITICAL");
     }
 
+    @Test
+    void reoffersOrderWhenAllPreviousOffersExpiredAndRiderComesBackOnline() {
+        // Isolated coordinates (Pune)
+        double lat = 18.5204;
+        double lng = 73.8567;
+        ActorsResponse actors = evalService.createActors(
+                new ActorsRequest(2, 1, 1, new GeoPoint(lat, lng), 2));
+        String r1 = actors.riders().get(0).id();
+        String r2 = actors.riders().get(1).id();
+        String restId = actors.restaurants().get(0).id();
+        String custId = actors.customers().get(0).id();
+
+        Instant now = Instant.now();
+        Order order = createReadyOrder(custId, restId, lat + 0.01, lng + 0.01);
+
+        // Both riders previously received offers that expired while they went offline
+        DispatchOffer old1 = new DispatchOffer("off_" + UUID.randomUUID().toString().substring(0, 12),
+                order.getId(), r1, 0.2, now.minusSeconds(120), now.minusSeconds(90));
+        old1.setStatus(OfferStatus.EXPIRED);
+        old1.setRespondedAt(now.minusSeconds(90));
+        DispatchOffer old2 = new DispatchOffer("off_" + UUID.randomUUID().toString().substring(0, 12),
+                order.getId(), r2, 0.4, now.minusSeconds(80), now.minusSeconds(50));
+        old2.setStatus(OfferStatus.EXPIRED);
+        old2.setRespondedAt(now.minusSeconds(50));
+        offerRepository.saveAll(List.of(old1, old2));
+
+        // While both are offline, no offer can be created
+        assertThat(dispatchService.dispatchOrder(order.getId())).isEmpty();
+
+        // Rider 2 comes back online with a fresh ping after expiry -> gets re-offered immediately!
+        Rider rider2 = riderRepository.findById(r2).orElseThrow();
+        rider2.recordPing(lat + 0.001, lng + 0.001, now);
+        riderRepository.save(rider2);
+        locationStore.updateLocation(r2, lat + 0.001, lng + 0.001, now);
+
+        DispatchOffer reoffer = dispatchService.dispatchOrder(order.getId()).orElseThrow();
+        assertThat(reoffer.getRiderId()).isEqualTo(r2);
+        assertThat(reoffer.getStatus()).isEqualTo(OfferStatus.PENDING);
+        assertThat(reoffer.getId()).isNotEqualTo(old2.getId());
+    }
+
     private void runAccept(CountDownLatch start, String riderId, String offerId,
                            AtomicInteger successes, AtomicInteger conflicts) {
         try {

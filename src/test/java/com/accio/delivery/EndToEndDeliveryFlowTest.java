@@ -41,7 +41,7 @@ class EndToEndDeliveryFlowTest {
                   "riders": 2,
                   "restaurants": 1,
                   "customers": 1,
-                  "near": {"lat": 28.6139, "lng": 77.2090},
+                  "near": {"lat": 17.3850, "lng": 78.4867},
                   "rider_capacity": 2
                 }
                 """;
@@ -74,13 +74,13 @@ class EndToEndDeliveryFlowTest {
         mockMvc.perform(post("/api/riders/" + riderNearId + "/location")
                         .header("Authorization", "Bearer " + riderNearToken)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"lat\": 28.6140, \"lng\": 77.2091}"))
+                        .content("{\"lat\": 17.3851, \"lng\": 78.4868}"))
                 .andExpect(status().isOk());
 
         mockMvc.perform(post("/api/riders/" + riderFarId + "/location")
                         .header("Authorization", "Bearer " + riderFarToken)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"lat\": 28.6500, \"lng\": 77.2500}"))
+                        .content("{\"lat\": 17.4200, \"lng\": 78.5200}"))
                 .andExpect(status().isOk());
 
         // 4. Idempotent order creation (M2)
@@ -90,8 +90,8 @@ class EndToEndDeliveryFlowTest {
                   "restaurant_id": "%s",
                   "items": [{"name": "Masala Dosa", "quantity": 2, "unit_price": 150.00}],
                   "delivery_address": "Connaught Place",
-                  "dropoff_lat": 28.6200,
-                  "dropoff_lng": 77.2150
+                  "dropoff_lat": 17.3920,
+                  "dropoff_lng": 78.4930
                 }
                 """.formatted(restId);
 
