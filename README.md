@@ -4,6 +4,12 @@ Real-time food delivery, geo-dispatch, signed payment webhooks, live tracking (S
 
 For system diagrams, database schema, Redis keyspace, and design trade-offs, see **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
+### Live Deployment (Render)
+- **Base URL:** https://accio-fs3t.onrender.com
+- **Swagger UI (`/docs`):** https://accio-fs3t.onrender.com/docs
+- **OpenAPI JSON:** https://accio-fs3t.onrender.com/v3/api-docs
+- **Health Check:** https://accio-fs3t.onrender.com/api/health
+
 ---
 
 ## Feature Status
