@@ -17,6 +17,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 @Service
@@ -35,6 +36,8 @@ public class DispatchService {
     private final SurgeService surgeService;
     private final TransactionTemplate transactionTemplate;
     private final AppProperties properties;
+    private final ConcurrentHashMap<String, Instant> nextRetryAtByOrder = new ConcurrentHashMap<>();
+    private static final long EMPTY_SEARCH_BACKOFF_SECONDS = 120L;
 
     public DispatchService(
             OrderRepository orderRepository,
@@ -107,7 +110,32 @@ public class DispatchService {
             return Optional.empty();
         }
 
+        // Fast-path: probe base radius first so we skip SurgeService full-table scans when no riders are online.
+        List<RiderLocationStore.NearbyRider> nearby = locationStore.findNearbyOnlineRiders(
+                restaurant.getLat(),
+                restaurant.getLng(),
+                properties.dispatch().radiusKm(),
+                properties.dispatch().maxCandidates(),
+                properties.rider().offlineTimeoutSeconds()
+        );
+        if (nearby.isEmpty()) {
+            order.incrementDispatchAttempts();
+            order.setUpdatedAt(now);
+            orderRepository.save(order);
+            return Optional.empty();
+        }
+
         SurgeService.SurgeSnapshot surge = surgeService.evaluateArea(restaurant.getLat(), restaurant.getLng());
+
+        if (surge.effectiveRadiusKm() > properties.dispatch().radiusKm()) {
+            nearby = locationStore.findNearbyOnlineRiders(
+                    restaurant.getLat(),
+                    restaurant.getLng(),
+                    surge.effectiveRadiusKm(),
+                    properties.dispatch().maxCandidates(),
+                    properties.rider().offlineTimeoutSeconds()
+            );
+        }
 
         Set<String> alreadyOfferedRiderIds = existingOffers.stream()
                 .map(DispatchOffer::getRiderId)
@@ -120,14 +148,6 @@ public class DispatchService {
                 lastExpiredAtByRider.merge(o.getRiderId(), expiredAt, (a, b) -> a.isAfter(b) ? a : b);
             }
         }
-
-        List<RiderLocationStore.NearbyRider> nearby = locationStore.findNearbyOnlineRiders(
-                restaurant.getLat(),
-                restaurant.getLng(),
-                surge.effectiveRadiusKm(),
-                properties.dispatch().maxCandidates(),
-                properties.rider().offlineTimeoutSeconds()
-        );
 
         order.incrementDispatchAttempts();
         order.setUpdatedAt(now);
@@ -335,19 +355,37 @@ public class DispatchService {
      *   1) Expires offers past the 30-second window.
      *   2) Re-dispatches READY unassigned orders oldest-first (fair priority under surge).
      */
-    @Scheduled(fixedDelayString = "${app.dispatch.scheduler-interval-ms:1000}")
+    public void clearBackoff() {
+        nextRetryAtByOrder.clear();
+    }
+
+    @Scheduled(fixedDelayString = "${app.dispatch.scheduler-interval-ms:30000}")
     public void processExpiredOffersAndDispatch() {
         if (!properties.dispatch().enabled()) {
             return;
         }
         try {
-            expireTimedOutOffers();
+            if (expireTimedOutOffers() > 0) {
+                nextRetryAtByOrder.clear();
+            }
+            Instant now = Instant.now();
             List<Order> unassignedReady = new ArrayList<>(orderRepository.findByStatusAndRiderIdIsNull(OrderStatus.READY));
+            Set<String> activeIds = unassignedReady.stream().map(Order::getId).collect(Collectors.toSet());
+            nextRetryAtByOrder.keySet().retainAll(activeIds);
             unassignedReady.sort(Comparator.comparing(
                     o -> o.getReadyAt() != null ? o.getReadyAt() : o.getPlacedAt()
             ));
             for (Order order : unassignedReady) {
-                dispatchOrder(order.getId());
+                Instant retryAt = nextRetryAtByOrder.get(order.getId());
+                if (retryAt != null && retryAt.isAfter(now)) {
+                    continue;
+                }
+                Optional<DispatchOffer> offer = dispatchOrder(order.getId());
+                if (offer.isPresent()) {
+                    nextRetryAtByOrder.remove(order.getId());
+                } else {
+                    nextRetryAtByOrder.put(order.getId(), now.plusSeconds(EMPTY_SEARCH_BACKOFF_SECONDS));
+                }
             }
         } catch (Exception ex) {
             log.warn("Dispatch scheduler iteration error: {}", ex.getMessage());

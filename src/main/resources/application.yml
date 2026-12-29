@@ -78,14 +78,14 @@ app:
 
   rider:
     offline-timeout-seconds: ${RIDER_OFFLINE_TIMEOUT_SECONDS:60}
-    cleanup-interval-ms: ${RIDER_CLEANUP_INTERVAL_MS:5000}
+    cleanup-interval-ms: ${RIDER_CLEANUP_INTERVAL_MS:60000}
     average-speed-kmh: ${RIDER_AVERAGE_SPEED_KMH:25.0}
 
   dispatch:
     enabled: ${DISPATCH_ENABLED:true}
     radius-km: ${DISPATCH_RADIUS_KM:10.0}
     offer-timeout-seconds: ${DISPATCH_OFFER_TIMEOUT_SECONDS:30}
-    scheduler-interval-ms: ${DISPATCH_SCHEDULER_INTERVAL_MS:1000}
+    scheduler-interval-ms: ${DISPATCH_SCHEDULER_INTERVAL_MS:30000}
     max-candidates: ${DISPATCH_MAX_CANDIDATES:50}
     batching-enabled: ${DISPATCH_BATCHING_ENABLED:true}
     max-batch-pickup-distance-km: ${DISPATCH_MAX_BATCH_PICKUP_KM:1.5}

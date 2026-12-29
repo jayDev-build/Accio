@@ -31,6 +31,7 @@ public class RiderService {
     private final DispatchOfferRepository offerRepository;
     private final RiderLocationStore locationStore;
     private final TrackingService trackingService;
+    private final DispatchService dispatchService;
     private final AppProperties properties;
 
     public RiderService(
@@ -38,12 +39,13 @@ public class RiderService {
             DispatchOfferRepository offerRepository,
             RiderLocationStore locationStore,
             TrackingService trackingService,
-            AppProperties properties
-    ) {
+            DispatchService dispatchService,
+            AppProperties properties) {
         this.riderRepository = riderRepository;
         this.offerRepository = offerRepository;
         this.locationStore = locationStore;
         this.trackingService = trackingService;
+        this.dispatchService = dispatchService;
         this.properties = properties;
     }
 
@@ -53,11 +55,15 @@ public class RiderService {
         Rider rider = riderRepository.findById(riderId)
                 .orElseThrow(() -> ApiException.notFound("RIDER_NOT_FOUND", "Rider not found"));
 
+        boolean wasOffline = !rider.isOnline();
         Instant now = Instant.now();
         rider.recordPing(request.lat(), request.lng(), now);
         riderRepository.save(rider);
 
         locationStore.updateLocation(riderId, request.lat(), request.lng(), now);
+        if (wasOffline) {
+            dispatchService.clearBackoff();
+        }
         trackingService.publishRiderLocation(riderId, request.lat(), request.lng(), now);
 
         return new LocationPingResponse(riderId, request.lat(), request.lng(), true, now);
@@ -92,7 +98,7 @@ public class RiderService {
      * Marks riders silent for more than offlineTimeoutSeconds (default 60s) offline
      * and removes them from Redis GEO so they will not receive new dispatch offers.
      */
-    @Scheduled(fixedDelayString = "${app.rider.cleanup-interval-ms:5000}")
+    @Scheduled(fixedDelayString = "${app.rider.cleanup-interval-ms:60000}")
     @Transactional
     public void evictStaleRiders() {
         long timeoutSeconds = properties.rider().offlineTimeoutSeconds();
